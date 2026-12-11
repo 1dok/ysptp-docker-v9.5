@@ -1,0 +1,119 @@
+name: Build ARM64 Docker image and GitHub Release
+
+on:
+  push:
+    branches:
+      - arm64
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: arm64-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run source checks and regression tests
+        run: |
+          python -m py_compile ysp-live-lite.py
+          python tests/test_lite.py
+
+      - name: Calculate image and release tags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "image_tag=${GITHUB_SHA::6}" >> "$GITHUB_OUTPUT"
+          base_tag="$(TZ=Asia/Shanghai date +%Y%m%d)"
+          release_tag="$base_tag"
+          suffix=2
+          while git ls-remote --exit-code --tags origin "refs/tags/$release_tag" >/dev/null 2>&1 \
+             || gh release view "$release_tag" >/dev/null 2>&1; do
+            release_tag="${base_tag}-${suffix}"
+            suffix=$((suffix + 1))
+          done
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $release_tag"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ARM64 image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+      - name: Export loadable ARM64 Docker image archive
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          outputs: type=docker,dest=/tmp/ysptp-docker-v9.5-arm64.tar
+          tags: ysptp-docker-v9.5:${{ steps.meta.outputs.image_tag }}
+          cache-from: type=gha
+          provenance: false
+          sbom: false
+
+      - name: Compress archive and generate checksum
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="ysptp-docker-v9.5-arm64-${{ steps.meta.outputs.release_tag }}.tar.gz"
+          gzip -1 -c /tmp/ysptp-docker-v9.5-arm64.tar > "$archive"
+          sha256sum "$archive" > SHA256SUMS
+          ls -lh "$archive" SHA256SUMS
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ steps.meta.outputs.release_tag }}" \
+            "${{ steps.package.outputs.archive }}" SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "ARM64 Docker ${{ steps.meta.outputs.release_tag }}" \
+            --notes "ARM64 Docker image built from commit $GITHUB_SHA.
+
+          Docker image: ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.image_tag }}
+
+          Load on ARM64:
+          `docker load -i ${{ steps.package.outputs.archive }}`
+
+          Verify:
+          `sha256sum -c SHA256SUMS`
+
+          Source code and application logic are unchanged by this build workflow."
