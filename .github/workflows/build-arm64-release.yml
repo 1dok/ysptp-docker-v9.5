@@ -41,6 +41,8 @@ jobs:
 
       - name: Calculate image and release tags
         id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
